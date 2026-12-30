@@ -1,172 +1,277 @@
 name: Build Mendaki Merbabu Android
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, master]
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: merbabu-android-${{ github.ref }}
+  group: mendaki-merbabu-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-apk:
-    name: Build APK Android
+  build:
+    name: Generate project and build APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+
     steps:
-      - name: Checkout project
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Validate source files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s www/index.html || { echo 'ERROR: file www/index.html wajib ada (source game HTML).' ; exit 1; }
+          test -s merbabu.png || { echo 'ERROR: file merbabu.png wajib ada di root repository.' ; exit 1; }
+
+      - name: Set up Node.js and Java
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+          node-version: '20'
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
+      # Do not use android-actions/setup-android here. The previous workflow
+      # passed "--install" to sdkmanager, which made it search for a package
+      # literally named "tools". sdkmanager installs packages as positional args.
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
-
-      - name: Create Android build configuration
         shell: bash
         run: |
           set -euo pipefail
-          test -f www/index.html || { echo 'ERROR: www/index.html tidak ditemukan.'; exit 1; }
-          test -f merbabu.png || { echo 'ERROR: merbabu.png tidak ditemukan di root repository.'; exit 1; }
-          mkdir -p www scripts android-overrides
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo 'ERROR: sdkmanager tidak ditemukan pada runner.'
+            find "$SDK_ROOT" -maxdepth 4 -type f -name sdkmanager -print || true
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            'platform-tools' \
+            'platforms;android-34' \
+            'build-tools;34.0.0'
+
+      - name: Generate all project configuration and offline cache files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p scripts www
           cp merbabu.png www/merbabu.png
+
           cat > package.json <<'JSON'
           {
-            "name": "mendaki-merbabu",
+            "name": "mendaki-merbabu-android",
             "version": "1.0.0",
             "private": true,
-            "scripts": {"prepare-web": "node scripts/prepare.js"},
+            "description": "Mendaki Merbabu 3D Android app",
+            "scripts": {
+              "prepare:web": "node scripts/prepare-web.js",
+              "android:sync": "cap sync android"
+            },
             "dependencies": {
               "@capacitor/android": "6.2.0",
               "@capacitor/core": "6.2.0",
               "three": "0.128.0"
             },
-            "devDependencies": {"@capacitor/cli": "6.2.0"}
+            "devDependencies": {
+              "@capacitor/cli": "6.2.0"
+            }
           }
           JSON
+
           cat > capacitor.config.json <<'JSON'
           {
             "appId": "id.mendaki.merbabu",
             "appName": "Mendaki Merbabu",
             "webDir": "www",
-            "bundledWebRuntime": false
+            "bundledWebRuntime": false,
+            "android": {
+              "allowMixedContent": false,
+              "webContentsDebuggingEnabled": false
+            }
           }
           JSON
-          cat > scripts/prepare.js <<'JS'
+
+          cat > scripts/prepare-web.js <<'JS'
           const fs = require('fs');
-          fs.copyFileSync('node_modules/three/build/three.min.js', 'www/three.min.js');
-          JS
-          cat > android-overrides/MainActivity.java <<'JAVA'
-          package id.mendaki.merbabu;
+          const path = require('path');
+          const htmlPath = path.join('www', 'index.html');
+          let html = fs.readFileSync(htmlPath, 'utf8');
 
-          import android.view.View;
-          import com.getcapacitor.BridgeActivity;
+          // Provide the local Three.js file expected by the existing game HTML.
+          fs.copyFileSync(require.resolve('three/build/three.min.js'), path.join('www', 'three.min.js'));
 
-          public class MainActivity extends BridgeActivity {
-              @Override
-              public void onWindowFocusChanged(boolean hasFocus) {
-                  super.onWindowFocusChanged(hasFocus);
-                  if (hasFocus) {
-                      getWindow().getDecorView().setSystemUiVisibility(
-                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                          | View.SYSTEM_UI_FLAG_FULLSCREEN
-                          | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                          | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                          | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                      );
-                  }
-              }
+          // Register a service worker so the local game shell and its local
+          // resources can be cached by Android WebView for subsequent launches.
+          const registration = `\n<script>
+          (() => {
+            if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+              window.addEventListener('load', () => {
+                navigator.serviceWorker.register('./sw.js').catch(err => console.warn('Cache offline belum aktif:', err));
+              }, { once: true });
+            }
+          })();
+          </script>\n`;
+          if (!html.includes("navigator.serviceWorker.register('./sw.js')")) {
+            html = html.replace(/<\/body>/i, registration + '</body>');
+            if (!html.includes("navigator.serviceWorker.register('./sw.js')")) html += registration;
+            fs.writeFileSync(htmlPath, html);
           }
-          JAVA
 
-      - name: Install web and Android dependencies
-        run: npm install --no-audit --no-fund
+          // A required in-app notice explains that the game stores offline
+          // assets in its private app storage. This is not an Android runtime
+          // permission: app-private storage and Cache API need no broad storage
+          // permission. The user can choose to enable the offline cache.
+          const gate = `\n<style>
+          #merbabu-storage-gate{position:fixed;z-index:2147483000;inset:0;background:#07130fee;color:#fff;display:none;align-items:center;justify-content:center;padding:22px;font:16px system-ui}
+          #merbabu-storage-gate .panel{max-width:440px;background:#142c22;border:1px solid #e9b44c;border-radius:16px;padding:22px;box-shadow:0 12px 50px #0009}
+          #merbabu-storage-gate h2{margin:0 0 10px;color:#e9b44c;font-size:21px}
+          #merbabu-storage-gate p{line-height:1.5;color:#e8eee9}
+          #merbabu-storage-gate button{border:0;border-radius:9px;padding:12px 16px;font-weight:700;background:#e9b44c;color:#142c22;width:100%;margin-top:8px}
+          #merbabu-storage-gate .secondary{background:#33483e;color:#fff}
+          </style>
+          <div id="merbabu-storage-gate" role="dialog" aria-modal="true" aria-labelledby="merbabu-storage-title">
+            <div class="panel">
+              <h2 id="merbabu-storage-title">Penyimpanan asset & cache</h2>
+              <p>Game akan menyimpan file game dan cache offline di ruang penyimpanan khusus aplikasi agar pembukaan berikutnya lebih cepat. Data ini dikelola Android dan tidak membutuhkan izin akses seluruh file.</p>
+              <button id="merbabu-storage-allow">Izinkan penyimpanan offline</button>
+              <button id="merbabu-storage-retry" class="secondary">Belum sekarang — tampilkan lagi</button>
+              <p id="merbabu-storage-status" aria-live="polite" style="font-size:12px"></p>
+            </div>
+          </div>
+          <script>
+          (() => {
+            const gate = document.getElementById('merbabu-storage-gate');
+            if (!gate) return;
+            const key = 'merbabu_offline_cache_consent_v1';
+            const status = document.getElementById('merbabu-storage-status');
+            const show = () => { gate.style.display = 'flex'; };
+            if (localStorage.getItem(key) !== 'yes') show();
+            document.getElementById('merbabu-storage-allow').addEventListener('click', async () => {
+              try {
+                if ('caches' in window) {
+                  const cache = await caches.open('merbabu-game-v1');
+                  await cache.addAll(['./', './index.html', './three.min.js', './merbabu.png', './sw.js']);
+                }
+                localStorage.setItem(key, 'yes');
+                gate.style.display = 'none';
+              } catch (e) {
+                status.textContent = 'Cache belum dapat disiapkan. Periksa ruang penyimpanan lalu tekan Izinkan lagi.';
+              }
+            });
+            document.getElementById('merbabu-storage-retry').addEventListener('click', () => {
+              status.textContent = 'Penyimpanan offline diperlukan untuk mengaktifkan cache. Tekan tombol izin saat siap.';
+            });
+          })();
+          </script>\n`;
+          if (!html.includes('merbabu-storage-gate')) {
+            html = html.replace(/<\/body>/i, gate + '</body>');
+            if (!html.includes('merbabu-storage-gate')) html += gate;
+            fs.writeFileSync(htmlPath, html);
+          }
+          JS
 
-      - name: Prepare web assets
-        run: npm run prepare-web
+          cat > www/sw.js <<'JS'
+          const CACHE_NAME = 'merbabu-game-v1';
+          const APP_FILES = ['./', './index.html', './three.min.js', './merbabu.png'];
+          self.addEventListener('install', event => {
+            event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(APP_FILES)).then(() => self.skipWaiting()));
+          });
+          self.addEventListener('activate', event => {
+            event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key)))).then(() => self.clients.claim()));
+          });
+          self.addEventListener('fetch', event => {
+            const url = new URL(event.request.url);
+            if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
+            event.respondWith(caches.match(event.request).then(cached => cached || fetch(event.request).then(response => {
+              if (response.ok) {
+                const copy = response.clone();
+                caches.open(CACHE_NAME).then(cache => cache.put(event.request, copy));
+              }
+              return response;
+            })));
+          });
+          JS
 
-      - name: Generate Android project
-        run: npx cap add android
+          cat > .gitignore <<'TXT'
+          node_modules/
+          android/
+          .gradle/
+          .idea/
+          *.jks
+          *.keystore
+          TXT
 
-      - name: Apply landscape mode and fullscreen activity
+          cat > ANDROID_STORAGE.md <<'MD'
+          # Penyimpanan Mendaki Merbabu
+          Game menggunakan cache offline WebView/Cache API dan ruang penyimpanan privat aplikasi Android. Penyimpanan privat aplikasi tidak membutuhkan izin `MANAGE_EXTERNAL_STORAGE` atau izin akses semua file. Cache akan tetap ada selama data aplikasi tidak dihapus atau aplikasi tidak di-uninstall. Pengguna dapat menghapusnya melalui pengaturan penyimpanan aplikasi Android.
+          MD
+
+      - name: Install dependencies and generate Android project
         shell: bash
         run: |
           set -euo pipefail
-          MANIFEST='android/app/src/main/AndroidManifest.xml'
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('android/app/src/main/AndroidManifest.xml')
-          s = p.read_text()
-          marker = '<activity'
-          pos = s.find(marker)
-          if pos < 0:
-              raise SystemExit('Elemen activity tidak ditemukan di AndroidManifest.xml')
-          end = s.find('>', pos)
-          tag = s[pos:end]
-          if 'android:screenOrientation=' not in tag:
-              s = s[:pos] + tag + ' android:screenOrientation="sensorLandscape"' + s[end:]
-          p.write_text(s)
-          PY
-          mkdir -p android/app/src/main/java/id/mendaki/merbabu
-          cp android-overrides/MainActivity.java android/app/src/main/java/id/mendaki/merbabu/MainActivity.java
+          npm install --no-audit --no-fund
+          npm run prepare:web
+          npx cap add android
 
-      - name: Create app icons from merbabu.png
+      - name: Configure Android app, landscape and icons
         shell: bash
         run: |
           set -euo pipefail
           python3 -m pip install --quiet pillow
           python3 - <<'PY'
-          from PIL import Image, ImageOps
           from pathlib import Path
+          from PIL import Image, ImageOps
+          manifest = Path('android/app/src/main/AndroidManifest.xml')
+          s = manifest.read_text()
+          import re
+          s = re.sub(r'(<activity\b[^>]*?)>', lambda m: m.group(1) + ' android:screenOrientation="sensorLandscape">' if 'android:screenOrientation' not in m.group(1) else m.group(0), s, count=1)
+          manifest.write_text(s)
           src = Image.open('merbabu.png').convert('RGBA')
-          sizes = {'mdpi':48, 'hdpi':72, 'xhdpi':96, 'xxhdpi':144, 'xxxhdpi':192}
-          for density, size in sizes.items():
+          for density, size in {'mdpi':48,'hdpi':72,'xhdpi':96,'xxhdpi':144,'xxxhdpi':192}.items():
               folder = Path(f'android/app/src/main/res/mipmap-{density}')
               folder.mkdir(parents=True, exist_ok=True)
-              icon = ImageOps.fit(src, (size, size), method=Image.Resampling.LANCZOS)
-              icon.save(folder / 'ic_launcher.png', optimize=True)
-              icon.save(folder / 'ic_launcher_round.png', optimize=True)
-          # Ikon adaptif Android: foreground transparan, latar belakang hijau gelap.
-          for density, size in {'mdpi':108, 'hdpi':162, 'xhdpi':216, 'xxhdpi':324, 'xxxhdpi':432}.items():
+              icon = ImageOps.fit(src, (size,size), method=Image.Resampling.LANCZOS)
+              icon.save(folder/'ic_launcher.png', optimize=True)
+              icon.save(folder/'ic_launcher_round.png', optimize=True)
+          # Adaptive launcher foreground assets and background color.
+          for density, size in {'mdpi':108,'hdpi':162,'xhdpi':216,'xxhdpi':324,'xxxhdpi':432}.items():
               folder = Path(f'android/app/src/main/res/mipmap-{density}')
-              fg = Image.new('RGBA', (size, size), (0,0,0,0))
-              mark = ImageOps.contain(src, (int(size*.72), int(size*.72)), method=Image.Resampling.LANCZOS)
-              fg.alpha_composite(mark, ((size-mark.width)//2, (size-mark.height)//2))
-              fg.save(folder / 'ic_launcher_foreground.png', optimize=True)
+              foreground = Image.new('RGBA', (size,size), (0,0,0,0))
+              mark = ImageOps.contain(src, (int(size*.70), int(size*.70)), method=Image.Resampling.LANCZOS)
+              foreground.alpha_composite(mark, ((size-mark.width)//2, (size-mark.height)//2))
+              foreground.save(folder/'ic_launcher_foreground.png', optimize=True)
+          values = Path('android/app/src/main/res/values')
+          values.mkdir(parents=True, exist_ok=True)
+          (values/'ic_launcher_background.xml').write_text('<resources><color name=\"ic_launcher_background\">#0C2330</color></resources>')
           PY
-          mkdir -p android/app/src/main/res/values
-          cat > android/app/src/main/res/values/ic_launcher_background.xml <<'XML'
-          <resources><color name="ic_launcher_background">#0C2330</color></resources>
-          XML
+          npx cap sync android
 
-      - name: Sync Capacitor Android
-        run: npx cap sync android
-
-      - name: Build debug APK
+      - name: Build Debug and Release APK
         working-directory: android
-        run: ./gradlew --no-daemon --stacktrace assembleDebug
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug assembleRelease
 
-      - name: Upload APK artifact
+      - name: Upload APK files
         uses: actions/upload-artifact@v4
         with:
-          name: Mendaki-Merbabu-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: Mendaki-Merbabu-Android-APK
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14
