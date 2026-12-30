@@ -1,0 +1,172 @@
+name: Build Mendaki Merbabu Android
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merbabu-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build APK Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Create Android build configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f www/index.html || { echo 'ERROR: www/index.html tidak ditemukan.'; exit 1; }
+          test -f merbabu.png || { echo 'ERROR: merbabu.png tidak ditemukan di root repository.'; exit 1; }
+          mkdir -p www scripts android-overrides
+          cp merbabu.png www/merbabu.png
+          cat > package.json <<'JSON'
+          {
+            "name": "mendaki-merbabu",
+            "version": "1.0.0",
+            "private": true,
+            "scripts": {"prepare-web": "node scripts/prepare.js"},
+            "dependencies": {
+              "@capacitor/android": "6.2.0",
+              "@capacitor/core": "6.2.0",
+              "three": "0.128.0"
+            },
+            "devDependencies": {"@capacitor/cli": "6.2.0"}
+          }
+          JSON
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "id.mendaki.merbabu",
+            "appName": "Mendaki Merbabu",
+            "webDir": "www",
+            "bundledWebRuntime": false
+          }
+          JSON
+          cat > scripts/prepare.js <<'JS'
+          const fs = require('fs');
+          fs.copyFileSync('node_modules/three/build/three.min.js', 'www/three.min.js');
+          JS
+          cat > android-overrides/MainActivity.java <<'JAVA'
+          package id.mendaki.merbabu;
+
+          import android.view.View;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      getWindow().getDecorView().setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                          | View.SYSTEM_UI_FLAG_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                      );
+                  }
+              }
+          }
+          JAVA
+
+      - name: Install web and Android dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Prepare web assets
+        run: npm run prepare-web
+
+      - name: Generate Android project
+        run: npx cap add android
+
+      - name: Apply landscape mode and fullscreen activity
+        shell: bash
+        run: |
+          set -euo pipefail
+          MANIFEST='android/app/src/main/AndroidManifest.xml'
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('android/app/src/main/AndroidManifest.xml')
+          s = p.read_text()
+          marker = '<activity'
+          pos = s.find(marker)
+          if pos < 0:
+              raise SystemExit('Elemen activity tidak ditemukan di AndroidManifest.xml')
+          end = s.find('>', pos)
+          tag = s[pos:end]
+          if 'android:screenOrientation=' not in tag:
+              s = s[:pos] + tag + ' android:screenOrientation="sensorLandscape"' + s[end:]
+          p.write_text(s)
+          PY
+          mkdir -p android/app/src/main/java/id/mendaki/merbabu
+          cp android-overrides/MainActivity.java android/app/src/main/java/id/mendaki/merbabu/MainActivity.java
+
+      - name: Create app icons from merbabu.png
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pillow
+          python3 - <<'PY'
+          from PIL import Image, ImageOps
+          from pathlib import Path
+          src = Image.open('merbabu.png').convert('RGBA')
+          sizes = {'mdpi':48, 'hdpi':72, 'xhdpi':96, 'xxhdpi':144, 'xxxhdpi':192}
+          for density, size in sizes.items():
+              folder = Path(f'android/app/src/main/res/mipmap-{density}')
+              folder.mkdir(parents=True, exist_ok=True)
+              icon = ImageOps.fit(src, (size, size), method=Image.Resampling.LANCZOS)
+              icon.save(folder / 'ic_launcher.png', optimize=True)
+              icon.save(folder / 'ic_launcher_round.png', optimize=True)
+          # Ikon adaptif Android: foreground transparan, latar belakang hijau gelap.
+          for density, size in {'mdpi':108, 'hdpi':162, 'xhdpi':216, 'xxhdpi':324, 'xxxhdpi':432}.items():
+              folder = Path(f'android/app/src/main/res/mipmap-{density}')
+              fg = Image.new('RGBA', (size, size), (0,0,0,0))
+              mark = ImageOps.contain(src, (int(size*.72), int(size*.72)), method=Image.Resampling.LANCZOS)
+              fg.alpha_composite(mark, ((size-mark.width)//2, (size-mark.height)//2))
+              fg.save(folder / 'ic_launcher_foreground.png', optimize=True)
+          PY
+          mkdir -p android/app/src/main/res/values
+          cat > android/app/src/main/res/values/ic_launcher_background.xml <<'XML'
+          <resources><color name="ic_launcher_background">#0C2330</color></resources>
+          XML
+
+      - name: Sync Capacitor Android
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mendaki-Merbabu-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
